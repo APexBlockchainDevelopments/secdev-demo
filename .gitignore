@@ -1,25 +1,8 @@
-*.db
-__pycache__/
-*.pyc
-*.log
-
-# Virtual environment
 .venv/
-venv/
-
-# Python
 __pycache__/
-*.pyc
-
-# Local runtime artifacts
+.pytest_cache/
+.hypothesis/
 *.db
 *.log
-
-# Recordings (large; keep local or attach to a release)
-*.cast
-
-# Test cache
-.pytest_cache/
 *.cast
 *.zip
-.venv/

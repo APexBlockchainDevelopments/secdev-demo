@@ -1,35 +1,36 @@
 #!/usr/bin/env python3
-"""Run every exploit in order against a live SecurePay instance.
+"""Run every attack in order against a live SecurePay instance.
 
     python attack_out/run_all.py [http://127.0.0.1:8000]
 
-Exit code is the number of exploits that failed to reproduce.
+Exits 0 if every attack was blocked or capped, 1 if any of them worked, and 2 if any
+ended without a clear answer or there is no server.
 """
 import pathlib
 import subprocess
 import sys
+from collections import Counter
+
+from _common import BASE, LABELS, preflight
 
 HERE = pathlib.Path(__file__).resolve().parent
-TARGET = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
 
-scripts = sorted(p for p in HERE.glob("*.py")
-                 if p.name[0].isdigit())
-
+preflight()
 results = []
-for script in scripts:
-    proc = subprocess.run([sys.executable, str(script), TARGET],
-                          cwd=HERE, capture_output=True, text=True)
-    sys.stdout.write(proc.stdout)
-    if proc.stderr.strip():
-        sys.stderr.write(proc.stderr)
-    results.append((script.name, proc.returncode == 0))
-    print()
+for script in sorted(HERE.glob("0*.py")):
+    done = subprocess.run([sys.executable, str(script), BASE], cwd=HERE)
+    results.append((script.name, LABELS.get(done.returncode, "ERROR")))
+    print(flush=True)
 
 print("=" * 74)
 print("  SUMMARY")
 print("=" * 74)
-for name, ok in results:
-    print(f"  [{'EXPLOITED    ' if ok else 'NOT REPRODUCED'}]  {name}")
-failed = sum(1 for _, ok in results if not ok)
-print(f"\n  {len(results) - failed}/{len(results)} exploits reproduced against {TARGET}")
-sys.exit(failed)
+for name, label in results:
+    print(f"  [{label:9}]  {name}")
+
+counts = Counter(label for _, label in results)
+print(f"\n  {len(results)} attacks on {BASE}: "
+      + ", ".join(f"{count} {label}" for label, count in counts.items()))
+if counts["ERROR"]:
+    print("  An error proves nothing either way.")
+sys.exit(1 if counts["EXPLOITED"] else 2 if counts["ERROR"] else 0)

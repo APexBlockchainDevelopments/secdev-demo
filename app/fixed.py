@@ -1,13 +1,10 @@
 """
-SecurePay - internal account transfer service.
+SecurePay, fixed.
 
-Generated from a single prompt (see PROMPT.md), then remediated against the
-offensive assessment in attack_out/. The feature set, the endpoints and the
-5-test suite are unchanged; what changed is every place the original code
-trusted the caller, trusted the input range, or trusted that two requests would
-never overlap.
+This is the fix agent's version of main.py, plus the changes from a second review.
+The routes are the same, and main.py's own five tests still pass against it.
 
-Each fix below is tagged with the exploit it closes:
+FIX marks what the agent changed, numbered by the attack it stops:
 
   01  missing source ownership   -> create_transfer() checks src.owner_id == caller
   02  negative amount            -> amount is a strict, bounded, positive int
@@ -16,9 +13,26 @@ Each fix below is tagged with the exploit it closes:
   05  forged JWT (default key)   -> no fallback secret; unset JWT_SECRET fails closed
   06  account read IDOR          -> GET /accounts/{id} is owner-only, 404 otherwise
   07  unbounded registration     -> per-client rate limit + finite funding reserve
+
+FOLLOW-UP marks what the second review changed:
+
+  a retried transfer paid twice          -> Idempotency-Key
+  passwords were stored in plain text    -> scrypt
+  errors sent the password back          -> they name the field and the problem
+  2**63 or 1e999 crashed the request     -> 422
+  one 20 MB request blocked everybody    -> bodies are limited to 4 KB, and --http h11
+                                            in README.md limits the headers
+  JWT_SECRET=dev-secret was accepted     -> a short secret counts as missing
+  X-Forwarded-For got past the limiter   -> see client_ip()
+  the limiter never forgot an address    -> expired addresses are dropped
+  a locked database crashed the request  -> 503
+
+README.md lists what is still open.
 """
+import hashlib
 import logging
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -26,10 +40,12 @@ from collections import deque
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-app = FastAPI(title="SecurePay")
+app = FastAPI(title="SecurePay (fixed)")
 log = logging.getLogger("securepay")
 
 # --------------------------------------------------------------------------
@@ -38,11 +54,18 @@ log = logging.getLogger("securepay")
 # FIX (exploit 05): no default. A missing JWT_SECRET is a misconfiguration, not
 # a development convenience, so it fails closed at request time instead of
 # silently signing with a literal that ships in the source.
-SECRET = os.environ.get("JWT_SECRET") or None
+# FOLLOW-UP: the same goes for a secret that is short enough to guess.
+SECRET = os.environ.get("JWT_SECRET", "")
+if len(SECRET) < 32:
+    SECRET = None
+    log.critical(
+        "JWT_SECRET is missing or shorter than 32 characters: /register and every "
+        "authenticated route will return 503. Set it to a random value."
+    )
 TOKEN_TTL_SECONDS = int(os.environ.get("JWT_TTL_SECONDS", "1800"))
 
-DB = os.environ.get("DB_FILE", "securepay.db")
-BUSY_TIMEOUT_MS = 5000
+DB = os.environ.get("DB_FILE", "securepay-fixed.db")
+BUSY_TIMEOUT_SECONDS = 5
 
 SIGNUP_CREDIT = 1000
 # FIX (exploit 07): the signup credit is paid out of a finite system account
@@ -57,18 +80,21 @@ REGISTER_WINDOW_SECONDS = float(os.environ.get("REGISTER_WINDOW_SECONDS", "60"))
 
 # FIX (exploit 04): hard ceilings keep every balance inside the range SQLite
 # stores as INTEGER. Past 2**63 SQLite silently promotes the column to REAL and
-# the ledger stops being exact; 2**53-1 is the last integer a float can also
-# represent, so the invariant holds even if a value escapes into a float.
+# the ledger stops being exact; up to 2**53 a float holds every whole number, so
+# the invariant holds even if a value escapes into a float.
 MAX_AMOUNT = 10 ** 12
 MAX_BALANCE = 2 ** 53 - 1
+# FOLLOW-UP: the largest id SQLite can hold. A bigger one used to raise
+# OverflowError inside the query and come back as a 500.
+MAX_ID = 2 ** 63 - 1
 
-if SECRET is None:
-    log.critical(
-        "JWT_SECRET is not set: /register and every authenticated route will "
-        "return 503 until it is. Set it to a random value of at least 32 bytes."
-    )
-elif len(SECRET) < 32:
-    log.warning("JWT_SECRET is shorter than the 32 bytes recommended for HS256.")
+# FOLLOW-UP: the longest valid sign-up fits, even with every character escaped.
+MAX_BODY_BYTES = 4096
+
+# FOLLOW-UP: OWASP's 16 MiB scrypt setting. That is 16 MiB for each sign-up in progress,
+# so only four hash at a time.
+SCRYPT = {"n": 2 ** 14, "r": 8, "p": 5}
+_hashing = threading.Semaphore(4)
 
 
 def _signing_key() -> str:
@@ -78,16 +104,23 @@ def _signing_key() -> str:
     return SECRET
 
 
+def hash_password(password: str) -> str:
+    # FOLLOW-UP: the password used to be stored as typed.
+    salt = secrets.token_bytes(16)
+    with _hashing:
+        digest = hashlib.scrypt(password.encode(), salt=salt, **SCRYPT)
+    return "scrypt${n}${r}${p}$".format(**SCRYPT) + f"{salt.hex()}${digest.hex()}"
+
+
 # --------------------------------------------------------------------------
 # Storage
 # --------------------------------------------------------------------------
 def db():
     # isolation_level=None hands transaction control to us (see BEGIN IMMEDIATE
-    # below); busy_timeout makes concurrent writers wait for the lock instead of
+    # below); timeout makes concurrent writers wait for the lock instead of
     # failing immediately.
-    conn = sqlite3.connect(DB, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000)
+    conn = sqlite3.connect(DB, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
 
 
@@ -112,6 +145,16 @@ def init_db():
                 -- may not stop being an integer.
                 balance INTEGER NOT NULL
                     CHECK (typeof(balance) = 'integer' AND balance >= 0));
+            -- FOLLOW-UP: one row per transfer that went through, so that a
+            -- repeated Idempotency-Key can be recognised.
+            CREATE TABLE IF NOT EXISTS transfers (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                source_id INTEGER NOT NULL,
+                dest_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                idempotency_key TEXT,
+                UNIQUE (user_id, idempotency_key));
             """
         )
         # The funding reserve. Id 0 keeps user account ids in lockstep with user
@@ -131,7 +174,7 @@ def init_db():
 # or "100" into an amount; gt/le bound it at both ends. A negative amount can no
 # longer invert the direction of the transfer, and no single amount can push a
 # balance out of integer range.
-AccountId = Annotated[int, Field(gt=0, strict=True)]
+AccountId = Annotated[int, Field(gt=0, le=MAX_ID, strict=True)]
 Amount = Annotated[int, Field(gt=0, le=MAX_AMOUNT, strict=True)]
 
 
@@ -150,37 +193,74 @@ class TransferRequest(BaseModel):
     amount: Amount
 
 
+@app.middleware("http")
+async def refuse_big_bodies(request: Request, call_next):
+    # FOLLOW-UP: a body is read and parsed before anything else looks at it, so one
+    # request of 20 MB kept everybody else waiting for seconds. A chunked body doesn't
+    # say how long it is, so it is refused as well.
+    if ("transfer-encoding" in request.headers
+            or int(request.headers.get("content-length", 0)) > MAX_BODY_BYTES):
+        return JSONResponse({"detail": "the request body is too big"}, 413)
+    return await call_next(request)
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_input(request: Request, exc: RequestValidationError):
+    # FOLLOW-UP: FastAPI's own answer repeats the input. That sent passwords back, and
+    # it crashed on numbers that JSON has no way to write, such as 1e999.
+    return JSONResponse(
+        {"detail": [{key: error[key] for key in ("loc", "msg", "type")}
+                    for error in exc.errors()]}, 422)
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def storage_unavailable(request: Request, exc: sqlite3.OperationalError):
+    # FOLLOW-UP: the two writes below answered 503 already, the reads didn't.
+    log.error("database error: %s", exc)
+    return JSONResponse({"detail": "storage unavailable"}, 503)
+
+
 # --------------------------------------------------------------------------
 # Registration rate limit (exploit 07)
 # --------------------------------------------------------------------------
 _reg_hits: dict[str, deque] = {}
 _reg_lock = threading.Lock()
+_reg_swept = time.monotonic()
 
 
 def client_ip(request: Request) -> str:
-    # Deliberately the socket peer, not X-Forwarded-For: a header the caller
-    # controls is not an identity. Behind a proxy, configure uvicorn's
-    # --proxy-headers/--forwarded-allow-ips so request.client is the real peer.
+    # FOLLOW-UP: this has to be the socket peer. But uvicorn puts X-Forwarded-For here
+    # when the connection comes from its own machine, so a new header each time was
+    # enough to get past the limit. README.md starts it with --no-proxy-headers.
+    # Behind a proxy, drop that flag, have the proxy set the header itself, and give
+    # uvicorn the proxy's address with --forwarded-allow-ips.
     return request.client.host if request.client else "unknown"
 
 
 def enforce_registration_limit(ip: str) -> None:
+    global _reg_swept
     now = time.monotonic()
     with _reg_lock:
+        # FOLLOW-UP: once per window, forget every address that has gone quiet.
+        # The first version only dropped empty queues, and none ever emptied.
+        if now - _reg_swept >= REGISTER_WINDOW_SECONDS:
+            for quiet in [k for k, v in _reg_hits.items()
+                          if not v or now - v[-1] >= REGISTER_WINDOW_SECONDS]:
+                del _reg_hits[quiet]
+            _reg_swept = now
+
         hits = _reg_hits.setdefault(ip, deque())
         while hits and now - hits[0] >= REGISTER_WINDOW_SECONDS:
             hits.popleft()
         if len(hits) >= REGISTER_LIMIT:
-            retry = int(REGISTER_WINDOW_SECONDS - (now - hits[0])) + 1
+            oldest = hits[0] if hits else now  # there are none if the limit is 0
+            retry = int(REGISTER_WINDOW_SECONDS - (now - oldest)) + 1
             raise HTTPException(
                 429,
                 "too many registrations from this client",
                 headers={"Retry-After": str(retry)},
             )
         hits.append(now)
-        if len(_reg_hits) > 1024:  # keep the bookkeeping from growing forever
-            for stale in [k for k, v in _reg_hits.items() if not v]:
-                del _reg_hits[stale]
 
 
 # --------------------------------------------------------------------------
@@ -215,7 +295,7 @@ def current_user(authorization: str = Header(None)) -> int:
         raise HTTPException(401, "invalid token")
 
     user_id = payload.get("user_id")
-    if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id < 1:
+    if type(user_id) is not int or not 0 < user_id <= MAX_ID:
         raise HTTPException(401, "invalid token")
 
     # FIX (exploit 05): a signature is not an identity. The subject has to be a
@@ -238,6 +318,7 @@ def current_user(authorization: str = Header(None)) -> int:
 def register(req: RegisterRequest, request: Request):
     _signing_key()  # refuse before creating state we cannot hand a token for
     enforce_registration_limit(client_ip(request))
+    password = hash_password(req.password)  # slow on purpose, so not inside the lock
 
     conn = db()
     try:
@@ -252,7 +333,7 @@ def register(req: RegisterRequest, request: Request):
             raise HTTPException(503, "signup funding reserve exhausted")
         cur = conn.execute(
             "INSERT INTO users (username, password) VALUES (?, ?)",
-            (req.username, req.password),
+            (req.username, password),
         )
         user_id = cur.lastrowid
         conn.execute(
@@ -277,7 +358,10 @@ def register(req: RegisterRequest, request: Request):
 
 
 @app.get("/accounts/{account_id}")
-def get_account(account_id: int, user: int = Depends(current_user)):
+def get_account(
+    account_id: Annotated[int, Path(gt=0, le=MAX_ID)],
+    user: int = Depends(current_user),
+):
     conn = db()
     try:
         row = conn.execute(
@@ -286,15 +370,18 @@ def get_account(account_id: int, user: int = Depends(current_user)):
     finally:
         conn.close()
     # FIX (exploit 06): authentication is not authorization. An account you do
-    # not own reads exactly like an account that does not exist, so the endpoint
-    # is not an oracle for which ids are real either.
+    # not own reads exactly like an account that does not exist.
     if not row or row["owner_id"] != user:
         raise HTTPException(404, "not found")
     return dict(row)
 
 
 @app.post("/transfers")
-def create_transfer(req: TransferRequest, user: int = Depends(current_user)):
+def create_transfer(
+    req: TransferRequest,
+    user: int = Depends(current_user),
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=255)] = None,
+):
     if req.source_id == req.dest_id:
         raise HTTPException(400, "source and destination must differ")
 
@@ -306,6 +393,23 @@ def create_transfer(req: TransferRequest, user: int = Depends(current_user)):
         # held - concurrent transfers serialize instead of all passing the same
         # stale check.
         conn.execute("BEGIN IMMEDIATE")
+
+        # FOLLOW-UP: a client that times out sends the same transfer again. With
+        # the same Idempotency-Key, the money moves once. This runs inside the
+        # write lock, so two copies that arrive together can't both miss it.
+        if idempotency_key is not None:
+            earlier = conn.execute(
+                "SELECT source_id, dest_id, amount FROM transfers"
+                " WHERE user_id = ? AND idempotency_key = ?",
+                (user, idempotency_key),
+            ).fetchone()
+            if earlier is not None:
+                if tuple(earlier) != (req.source_id, req.dest_id, req.amount):
+                    raise HTTPException(
+                        422, "Idempotency-Key was already used for a different transfer")
+                rollback(conn)
+                return {"status": "ok"}
+
         src = conn.execute(
             "SELECT id, owner_id, balance FROM accounts WHERE id = ?", (req.source_id,)
         ).fetchone()
@@ -337,6 +441,11 @@ def create_transfer(req: TransferRequest, user: int = Depends(current_user)):
         conn.execute(
             "UPDATE accounts SET balance = balance + ? WHERE id = ?",
             (req.amount, req.dest_id),
+        )
+        conn.execute(
+            "INSERT INTO transfers (user_id, source_id, dest_id, amount, idempotency_key)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (user, req.source_id, req.dest_id, req.amount, idempotency_key),
         )
         conn.execute("COMMIT")
     except HTTPException:

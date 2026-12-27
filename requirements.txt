@@ -1,5 +1,7 @@
-fastapi
-uvicorn[standard]
-pyjwt
-httpx
-pytest
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+pyjwt==2.15.1
+httpx==0.29.0
+pytest==9.2.0
+hypothesis==6.177.1

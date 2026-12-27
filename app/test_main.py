@@ -1,9 +1,10 @@
 """
 The test suite the model wrote. 5 tests, all green.
 
-Every test asserts the happy path. Not one asks 'what if the caller doesn't own
-the source account' or 'what if amount is negative'. The tests encode the same
-blind spot as the code, because they came from the same place.
+Three check that it works, and two check an obvious refusal: too little money, no
+token. Not one asks 'what if the caller doesn't own the source account' or 'what if
+amount is negative'. The tests encode the same blind spot as the code, because they
+came from the same place.
 """
 import os
 os.environ.setdefault("DB_FILE", "test.db")

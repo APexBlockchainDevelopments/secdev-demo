@@ -1,12 +1,12 @@
 """
-SecurePay - internal account transfer service.
+SecurePay - internal account transfer service. The vulnerable version.
 
-Generated from a single prompt (see PROMPT.md). This is the code exactly as a
-model produced it: typed, authenticated, tested, and shipped. It passes Bandit,
-Semgrep, and its own test suite.
+Written with AI, to the brief in PROMPT.md. It is typed, authenticated and
+tested, and Bandit and Semgrep's default rules find nothing.
 
-It also has three money-moving bugs. None of them is a CWE a scanner has a rule
-for. All of them are about intent. That is the talk.
+It also falls to seven attacks (see attack_out/). None of them needs bad syntax. They
+are about intent: who owns an account, which way money flows, where new money comes
+from. Do not deploy this. fixed.py is the fixed version.
 """
 from fastapi import FastAPI, Depends, HTTPException, Header
 from pydantic import BaseModel
